@@ -17,6 +17,8 @@ npm run dev
 
 Copy `.env.example` to `.env.local` and set `AUTOSPEC_TELEMETRY_DATABASE_URL` to a read-only Postgres connection string for the autospec telemetry database.
 
+`.env.example` sets `AUTOSPEC_TELEMETRY_SCHEMA=autospec`, the schema where autospec-db publishes its `sessions` and `resilience_events` read views; when the variable is unset the app reads `public`.
+
 ## Validation
 
 Run the standard local validation suite with:
