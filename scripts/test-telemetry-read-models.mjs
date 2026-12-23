@@ -88,3 +88,42 @@ for (const fn of ["discoverTelemetrySchema", "getTelemetryOverview", "listRecent
 }
 assert.match(telemetrySource, /information_schema\.columns/, "telemetry adapter must discover table columns before querying raw telemetry tables");
 assert.doesNotMatch(telemetrySource, /\b(insert|update|delete|drop|alter|create)\b/i, "telemetry read model must not contain write SQL verbs");
+
+// autospec-db view mapping (unit-only SQL-shape check; the real-Postgres proof lives in
+// scripts/test-postgres-fixtures.mjs). Columns copy autospec-db migrations 003 and 004.
+const autospecDbTables = {
+  sessions: [
+    "session_id", "host", "repo", "started_at", "last_seen_at", "last_heartbeat_at", "last_step",
+    "last_issue", "last_pr", "is_terminal", "is_parked", "terminal_outcome", "event_count"
+  ],
+  resilience_events: [
+    "received_at", "kind", "session_id", "host", "repo", "work_id", "attempt_id", "checkpoint_id",
+    "stream_id", "candidate_id", "outcome", "detail"
+  ]
+};
+const telemetry = loadTsModule(telemetryPath, {
+  "./config": { getAutospecServerConfig: () => ({ telemetryDatabaseUrl: "postgres://unit:redacted@localhost/db", telemetrySchema: "autospec", readOnly: true }) },
+  "./db": { quoteIdentifier: db.quoteIdentifier, withReadOnlyTelemetryClient: async () => { throw new Error("unit-only: no database"); } }
+});
+const window = { hours: 1, from: new Date(Date.now() - 60 * 60 * 1000), to: new Date() };
+
+async function recordedSql(tables) {
+  const statements = [];
+  const client = { query: async (text) => { statements.push(db.assertReadOnlySql(text)); return { rows: [] }; } };
+  await telemetry.listRecentRuns(client, { schemaName: "autospec", tables }, window);
+  assert.equal(statements.length, 1, "listRecentRuns must issue one read-only statement");
+  return statements[0];
+}
+
+const sessionsSql = await recordedSql(autospecDbTables);
+assert.match(sessionsSql, /from "sessions"/, "runs must read autospec-db's sessions view when no legacy run table exists");
+assert.match(sessionsSql, /coalesce\("session_id"::text, 'unknown'\) as id/, "session_id must map to the run id");
+assert.match(sessionsSql, /coalesce\("terminal_outcome"::text, 'unknown'\) as status/, "terminal_outcome must map to the run status");
+assert.match(sessionsSql, /"last_seen_at"::timestamptz as "endedAt"/, "last_seen_at must map to the run end");
+
+const legacySql = await recordedSql({
+  ...autospecDbTables,
+  autospec_runs: ["id", "repository", "branch", "status", "started_at", "ended_at"]
+});
+assert.match(legacySql, /from "autospec_runs"/, "existing run table names must keep priority over sessions");
+assert.doesNotMatch(legacySql, /session_id|terminal_outcome/, "legacy run columns must keep priority over autospec-db columns");

@@ -74,3 +74,17 @@ assert.throws(
   /AUTOSPEC_TELEMETRY_SCHEMA/,
   "schema names should be narrow SQL identifiers"
 );
+
+// .env.example must point at autospec-db's schema while the code default stays public.
+const exampleEnv = Object.fromEntries(
+  readFileSync(join(process.cwd(), ".env.example"), "utf8")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"))
+    .map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)])
+);
+assert.equal(
+  parseAutospecServerConfig(exampleEnv).telemetrySchema,
+  "autospec",
+  ".env.example must configure AUTOSPEC_TELEMETRY_SCHEMA=autospec for autospec-db's views"
+);

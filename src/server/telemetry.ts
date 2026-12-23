@@ -189,12 +189,17 @@ type TableRef = {
   columns: Set<string>;
 };
 
-const RUN_TABLES = ["autospec_runs", "runs", "run_state"];
-const EVENT_TABLES = ["autospec_events", "events", "telemetry_events"];
+// Legacy table names keep priority; the trailing names are autospec-db's read views
+// (autospec.sessions and autospec.resilience_events).
+const RUN_TABLES = ["autospec_runs", "runs", "run_state", "sessions"];
+const EVENT_TABLES = ["autospec_events", "events", "telemetry_events", "resilience_events"];
 const PR_TABLES = ["pull_requests", "prs", "github_pull_requests"];
 const AGENT_TABLES = ["agent_activity", "agents", "worker_activity"];
 const ERROR_TABLES = ["errors", "error_events", "failures"];
 const DISCOVERY_AUDIT_TABLES = ["discovery_cycles", "discovery_audit", "discovery_candidates", "autonomous_discovery_cycles"];
+const RUN_ID_COLUMNS = ["id", "run_id", "dispatch_id", "session_id"];
+const RUN_STATUS_COLUMNS = ["status", "state", "outcome", "terminal_outcome"];
+const EVENT_RUN_ID_COLUMNS = ["run_id", "dispatch_id", "id", "session_id"];
 const HEARTBEAT_COLUMNS = ["heartbeat_at", "last_heartbeat_at", "heartbeat_ts", "last_seen_at"];
 
 export async function discoverTelemetrySchema(
@@ -446,14 +451,14 @@ export async function getLatestAutonomousRunStatus(
   const table = findTable(discovered, RUN_TABLES);
   if (!table) return null;
 
-  const id = pickColumn(table, ["id", "run_id", "dispatch_id"]);
+  const id = pickColumn(table, RUN_ID_COLUMNS);
   const repository = pickColumn(table, ["repository", "repo", "repo_name", "name_with_owner"]);
   const branch = pickColumn(table, ["branch", "head_branch", "ref"]);
-  const status = pickColumn(table, ["status", "state", "outcome"]);
+  const status = pickColumn(table, RUN_STATUS_COLUMNS);
   const heartbeatAt = pickColumn(table, HEARTBEAT_COLUMNS);
-  const phase = pickColumn(table, ["phase", "current_phase", "step", "current_step", "lane"]);
+  const phase = pickColumn(table, ["phase", "current_phase", "step", "current_step", "lane", "last_step"]);
   const cycle = pickColumn(table, ["cycle", "current_cycle", "cycle_number", "iteration", "round"]);
-  const issueNumber = pickColumn(table, ["issue_number", "issue", "github_issue_number", "active_issue"]);
+  const issueNumber = pickColumn(table, ["issue_number", "issue", "github_issue_number", "active_issue", "last_issue"]);
   const observedAt = pickColumn(table, ["updated_at", "started_at", "created_at", "claimed_at", "ts", "timestamp"]);
   const latestOrder = recencyOrderExpr(heartbeatAt, observedAt);
 
@@ -504,12 +509,12 @@ export async function listRecentRuns(
   const table = findTable(discovered, RUN_TABLES);
   if (!table) return [];
 
-  const id = pickColumn(table, ["id", "run_id", "dispatch_id"]);
+  const id = pickColumn(table, RUN_ID_COLUMNS);
   const repository = pickColumn(table, ["repository", "repo", "repo_name", "name_with_owner"]);
   const branch = pickColumn(table, ["branch", "head_branch", "ref"]);
-  const status = pickColumn(table, ["status", "state", "outcome"]);
+  const status = pickColumn(table, RUN_STATUS_COLUMNS);
   const startedAt = pickColumn(table, ["started_at", "created_at", "claimed_at", "ts"]);
-  const endedAt = pickColumn(table, ["ended_at", "finished_at", "merged_at", "updated_at"]);
+  const endedAt = pickColumn(table, ["ended_at", "finished_at", "merged_at", "updated_at", "last_seen_at"]);
 
   const rows = await client.query<{
     id: string | null;
@@ -556,16 +561,16 @@ async function getRunSummary(
   const table = findTable(discovered, RUN_TABLES);
   if (!table) return null;
 
-  const id = pickColumn(table, ["id", "run_id", "dispatch_id"]);
+  const id = pickColumn(table, RUN_ID_COLUMNS);
   if (!id) return null;
 
   const repository = pickColumn(table, ["repository", "repo", "repo_name", "name_with_owner"]);
   const branch = pickColumn(table, ["branch", "head_branch", "ref"]);
-  const status = pickColumn(table, ["status", "state", "outcome"]);
+  const status = pickColumn(table, RUN_STATUS_COLUMNS);
   const startedAt = pickColumn(table, ["started_at", "claimed_at", "ts", "timestamp"]);
-  const endedAt = pickColumn(table, ["ended_at", "finished_at", "merged_at", "updated_at"]);
-  const issueNumber = pickColumn(table, ["issue_number", "issue", "github_issue_number"]);
-  const pullRequestNumber = pickColumn(table, ["pull_request_number", "pr_number", "pr", "github_pr_number"]);
+  const endedAt = pickColumn(table, ["ended_at", "finished_at", "merged_at", "updated_at", "last_seen_at"]);
+  const issueNumber = pickColumn(table, ["issue_number", "issue", "github_issue_number", "last_issue"]);
+  const pullRequestNumber = pickColumn(table, ["pull_request_number", "pr_number", "pr", "github_pr_number", "last_pr"]);
 
   const rows = await client.query<{
     id: string | null;
@@ -587,8 +592,8 @@ async function getRunSummary(
             case when ${columnExpr(startedAt)} is not null and ${columnExpr(endedAt)} is not null
                  then extract(epoch from (${columnExpr(endedAt)}::timestamptz - ${columnExpr(startedAt)}::timestamptz))
                  else null end as "durationSeconds",
-            ${numberExpr(issueNumber)} as "issueNumber",
-            ${numberExpr(pullRequestNumber)} as "pullRequestNumber"
+            ${nullableTextExpr(issueNumber)} as "issueNumber",
+            ${nullableTextExpr(pullRequestNumber)} as "pullRequestNumber"
        from ${quoteIdentifier(table.name)}
       where ${quoteIdentifier(id)}::text = $1
       limit 1`,
@@ -606,8 +611,8 @@ async function getRunSummary(
     startedAt: coerceDate(row.startedAt),
     endedAt: coerceDate(row.endedAt),
     durationSeconds: coerceNumber(row.durationSeconds),
-    issueNumber: coerceNumber(row.issueNumber),
-    pullRequestNumber: coerceNumber(row.pullRequestNumber)
+    issueNumber: parseIssueNumber(row.issueNumber),
+    pullRequestNumber: parseIssueNumber(row.pullRequestNumber)
   };
 }
 
@@ -619,15 +624,15 @@ async function listRunPhases(
   const table = findTable(discovered, AGENT_TABLES) ?? findTable(discovered, EVENT_TABLES);
   if (!table) return [];
 
-  const runId = pickColumn(table, ["run_id", "dispatch_id", "id"]);
+  const runId = pickColumn(table, EVENT_RUN_ID_COLUMNS);
   if (!runId) return [];
 
-  const name = pickColumn(table, ["phase", "step", "lane", "event_type", "type", "event"]);
+  const name = pickColumn(table, ["phase", "step", "lane", "event_type", "type", "event", "kind"]);
   const status = pickColumn(table, ["outcome", "status", "state"]);
-  const startedAt = pickColumn(table, ["started_at", "created_at", "ts", "timestamp", "happened_at"]);
+  const startedAt = pickColumn(table, ["started_at", "created_at", "ts", "timestamp", "happened_at", "received_at"]);
   const endedAt = pickColumn(table, ["ended_at", "finished_at", "updated_at"]);
   const elapsedSeconds = pickColumn(table, ["elapsed_seconds", "duration_seconds", "elapsed"]);
-  const summary = pickColumn(table, ["summary", "message", "details", "description"]);
+  const summary = pickColumn(table, ["summary", "message", "details", "description", "detail"]);
 
   const rows = await client.query<{
     name: string | null;
@@ -671,14 +676,14 @@ async function listValidationEvidence(
   const table = findTable(discovered, EVENT_TABLES) ?? findTable(discovered, AGENT_TABLES);
   if (!table) return [];
 
-  const runId = pickColumn(table, ["run_id", "dispatch_id", "id"]);
+  const runId = pickColumn(table, EVENT_RUN_ID_COLUMNS);
   if (!runId) return [];
 
-  const name = pickColumn(table, ["check_name", "validation", "phase", "step", "event_type", "type", "event"]);
+  const name = pickColumn(table, ["check_name", "validation", "phase", "step", "event_type", "type", "event", "kind"]);
   const status = pickColumn(table, ["check_status", "outcome", "status", "state"]);
-  const evidence = pickColumn(table, ["evidence", "summary", "message", "details", "description"]);
-  const checkedAt = pickColumn(table, ["checked_at", "finished_at", "updated_at", "created_at", "ts", "timestamp", "happened_at"]);
-  const kind = pickColumn(table, ["event_type", "type", "event", "phase", "step"]);
+  const evidence = pickColumn(table, ["evidence", "summary", "message", "details", "description", "detail"]);
+  const checkedAt = pickColumn(table, ["checked_at", "finished_at", "updated_at", "created_at", "ts", "timestamp", "happened_at", "received_at"]);
+  const kind = pickColumn(table, ["event_type", "type", "event", "phase", "step", "kind"]);
   const validationFilter = kind ? ` and lower(${quoteIdentifier(kind)}::text) similar to '%(valid|test|lint|typecheck|build|check)%'` : "";
 
   const rows = await client.query<{
@@ -714,11 +719,11 @@ async function listRunRelatedErrors(
   const table = findTable(discovered, ERROR_TABLES) ?? findTable(discovered, EVENT_TABLES);
   if (!table) return [];
 
-  const runId = pickColumn(table, ["run_id", "dispatch_id", "id"]);
+  const runId = pickColumn(table, EVENT_RUN_ID_COLUMNS);
   if (!runId) return [];
 
   const message = pickColumn(table, ["message", "error_message", "failure", "details", "summary"]);
-  const happenedAt = pickColumn(table, ["created_at", "ts", "timestamp", "happened_at", "updated_at"]);
+  const happenedAt = pickColumn(table, ["created_at", "ts", "timestamp", "happened_at", "updated_at", "received_at"]);
 
   const rows = await client.query<RunRelatedError>(
     `select ${textExpr(message, "unknown failure")} as message,
@@ -744,7 +749,7 @@ async function listRunStatusCounts(
   const table = findTable(discovered, RUN_TABLES);
   if (!table) return [];
 
-  const status = pickColumn(table, ["status", "state", "outcome"]);
+  const status = pickColumn(table, RUN_STATUS_COLUMNS);
   const startedAt = pickColumn(table, ["started_at", "created_at", "claimed_at", "ts"]);
 
   const rows = await client.query<{ status: string | null; count: string | number }>(
@@ -767,8 +772,8 @@ async function getIssueThroughput(
   const table = findTable(discovered, EVENT_TABLES);
   if (!table) return emptyIssueThroughput();
 
-  const kind = pickColumn(table, ["event_type", "type", "event", "status", "state"]);
-  const happenedAt = pickColumn(table, ["created_at", "ts", "timestamp", "happened_at"]);
+  const kind = pickColumn(table, ["event_type", "type", "event", "status", "state", "kind"]);
+  const happenedAt = pickColumn(table, ["created_at", "ts", "timestamp", "happened_at", "received_at"]);
 
   const rows = await client.query<{ bucket: string | null; count: string | number }>(
     `select lower(${textExpr(kind, "unknown")}) as bucket, count(*)::int as count
@@ -856,8 +861,8 @@ async function listErrorSummary(
 
   const message = pickColumn(table, ["message", "error_message", "failure", "details"]);
   const repository = pickColumn(table, ["repository", "repo", "repo_name", "name_with_owner"]);
-  const runId = pickColumn(table, ["run_id", "dispatch_id", "id"]);
-  const happenedAt = pickColumn(table, ["created_at", "ts", "timestamp", "happened_at"]);
+  const runId = pickColumn(table, EVENT_RUN_ID_COLUMNS);
+  const happenedAt = pickColumn(table, ["created_at", "ts", "timestamp", "happened_at", "received_at"]);
 
   const rows = await client.query<ErrorSummary>(
     `select ${textExpr(message, "unknown failure")} as message,
